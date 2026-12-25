@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!exporter.py
+!endpoints.json
+!tests/
+!tests/**

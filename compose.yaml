@@ -1,0 +1,15 @@
+services:
+  exporter:
+    build: .
+    env_file: .env
+    environment:
+      TZ: ${TZ:-UTC}
+      TMPDIR: /data
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
