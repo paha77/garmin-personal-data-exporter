@@ -1,10 +1,13 @@
 import json
+from io import BytesIO
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
-from exporter import ExportError, SEARCH, resolve_dates, sync
+from exporter import BASE, TOKEN, Client, ExportError, SEARCH, fetch, resolve_dates, sync
 
 
 class FakeClient:
@@ -25,6 +28,80 @@ class FakeClient:
 
 
 class ExportTests(unittest.TestCase):
+    def test_plain_text_token(self):
+        client = Client("synthetic-key")
+        client.request = MagicMock(return_value=(b"synthetic.header.signature\n", 200))
+        client.authenticate()
+        self.assertEqual(client.token, "synthetic.header.signature")
+
+    def test_invalid_token_response(self):
+        for body in (b"not a token", b"<html>Error</html>", b"[]", b"null"):
+            with self.subTest(body=body):
+                client = Client("synthetic-key")
+                client.request = MagicMock(return_value=(body, 200))
+                with self.assertRaises(ExportError):
+                    client.authenticate()
+                self.assertIsNone(client.token)
+
+    @patch("exporter.time.sleep")
+    def test_authentication_response_negotiation(self, sleep):
+        client = Client("synthetic-key")
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.side_effect = [b'{"access_token":"synthetic-token"}', b'[]', b'file']
+        response.status = 200
+
+        def open_request(request, timeout):
+            if request.full_url == BASE + TOKEN:
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(request.get_header("Authorization"), "ApiKey synthetic-key")
+                if request.get_header("Accept") != "*/*":
+                    self.fail("Token request restricts the response media type")
+            else:
+                self.assertEqual(request.get_header("Authorization"), "Bearer synthetic-token")
+            return response
+
+        client.opener = MagicMock()
+        client.opener.open.side_effect = open_request
+        self.assertEqual(client.request(SEARCH), (b'[]', 200))
+        self.assertEqual(client.request("/synthetic-download", binary=True), (b'file', 200))
+        requests = [call.args[0] for call in client.opener.open.call_args_list]
+        self.assertEqual([request.get_header("Accept") for request in requests],
+                         ["*/*", "application/json", "application/x-zip-compressed"])
+
+    @patch("exporter.time.sleep")
+    def test_http_error_context_and_redaction(self, sleep):
+        client = Client("synthetic-key")
+        client.token = "synthetic-token"
+        body = json.dumps({"error": "NotAcceptableException",
+                           "clientMessage": "Failed for 123456789 synthetic-key synthetic-token person@example.com\nretry",
+                           "errorId": "synthetic-reference", "privateData": "never-log-this"}).encode()
+        client.opener = MagicMock()
+        client.opener.open.side_effect = HTTPError(BASE, 406, "Not Acceptable", {}, BytesIO(body))
+        with self.assertLogs("garmin_exporter", level="DEBUG") as logs:
+            with self.assertRaises(ExportError) as raised:
+                client.request("/download-service/files/activity/123456789", binary=True)
+        output = str(raised.exception) + " ".join(logs.output)
+        for expected in ("HTTP 406", "/download-service/files/activity/{activityId}",
+                         "NotAcceptableException", "synthetic-reference"):
+            self.assertIn(expected, output)
+        for private in ("123456789", "synthetic-key", "synthetic-token", "person@example.com", "never-log-this"):
+            self.assertNotIn(private, output)
+        self.assertEqual(client.opener.open.call_count, 1)
+
+    def test_response_summary_excludes_values(self):
+        client = MagicMock()
+        client.request.return_value = (b'{"heartRate":987654,"displayName":"Synthetic Private Name"}', 200)
+        with TemporaryDirectory() as directory:
+            with self.assertLogs("garmin_exporter", level="DEBUG") as logs:
+                fetch(client, Path(directory), "synthetic", "day/summary", "/usersummary-service/usersummary/daily",
+                      {"calendarDate": "2026-01-02"}, [])
+        output = " ".join(logs.output)
+        self.assertIn("calendarDate=2026-01-02", output)
+        self.assertIn("fields=heartRate, displayName", output)
+        self.assertNotIn("987654", output)
+        self.assertNotIn("Synthetic Private Name", output)
+
     def test_dates(self):
         today = date(2026, 12, 25)
         with self.assertRaises(ExportError):

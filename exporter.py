@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -29,6 +30,38 @@ class NoRedirect(HTTPRedirectHandler):
         return None  # Never forward credentials to a redirect destination.
 
 
+def request_label(path, query=None):
+    # Keep calendar dates, but never expose activity IDs or arbitrary query values.
+    path = re.sub(r"(?<=/)[0-9]+(?=/|$)", "{activityId}", path)
+    safe = {key: value if key in {"date", "calendarDate", "startDate", "endDate", "start", "limit", "excludeChildren"}
+            else "[redacted]" for key, value in (query or {}).items()}
+    return path + ("?" + urlencode(safe) if safe else "")
+
+
+def garmin_error(exc, secrets):
+    """Extract bounded diagnostic fields, never dump arbitrary error payloads."""
+    try:
+        payload = json.loads(exc.read(16384))
+    except (ValueError, OSError):
+        return "No JSON error details"
+    if not isinstance(payload, dict):
+        return "No JSON error details"
+    details = []
+    for key in ("error", "message", "clientMessage", "error_description", "errorId"):
+        value = payload.get(key)
+        if not isinstance(value, str):
+            continue
+        for secret in secrets:
+            if secret:
+                value = value.replace(secret, "[redacted]")
+        value = re.sub(r"[\w.+-]+@[\w.-]+", "[redacted]", value)
+        value = re.sub(r"\b[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b", "[redacted]", value)
+        if key != "errorId":
+            value = re.sub(r"\b\d+(?:\.\d+)?\b", "[redacted]", value)
+        details.append(key + "=" + " ".join(value.split())[:500])
+    return "; ".join(details) or "No JSON error details"
+
+
 class Client:
     def __init__(self, key):
         self.key = key
@@ -40,42 +73,56 @@ class Client:
         if not auth and self.token is None:
             self.authenticate()
         url = BASE + path + ("?" + urlencode(query) if query else "")
+        label = request_label(path, query)
+        method = "POST" if auth else "GET"
+        accept = "*/*" if auth else ("application/x-zip-compressed" if binary else "application/json")
         for attempt in range(5):
-            LOG.debug("Request %s attempt %d", "token" if auth else "data", attempt + 1)
+            LOG.debug("Request %s %s; Accept=%s; attempt %d/5", method, label, accept, attempt + 1)
             time.sleep(max(0, 0.25 - (time.monotonic() - self.last_request)))
             self.last_request = time.monotonic()
-            req = Request(url, method="POST" if auth else "GET", headers={
+            req = Request(url, method=method, headers={
                 "Authorization": ("ApiKey " + self.key) if auth else ("Bearer " + self.token),
-                "Accept": "application/octet-stream" if binary else "application/json",
+                # Match Garmin's token example without restricting its response media type.
+                "Accept": accept,
             })
             try:
                 with self.opener.open(req, timeout=60) as response:
                     return response.read(), response.status
             except HTTPError as exc:
+                details = garmin_error(exc, [self.key, self.token] + re.findall(r"(?<=/)[0-9]+(?=/|$)", path))
+                context = f"Garmin HTTP {exc.code} for {method} {label}: {details}"
                 if exc.code == 401 and not auth and attempt == 0:
+                    LOG.warning("%s; renewing access token", context)
                     self.authenticate()
                     continue
                 if (exc.code == 429 or 500 <= exc.code < 600) and attempt < 4:
-                    LOG.warning("Garmin HTTP %d; retrying request", exc.code)
+                    LOG.warning("%s; retrying request", context)
                     wait = exc.headers.get("Retry-After", "")
                     # Long server delays fail safely so a scheduler can retry later.
                     if wait.isdigit() and int(wait) > 60:
-                        raise ExportError("Garmin requested a long retry delay; retry later.") from None
+                        raise ExportError(context + "; Garmin requested a long retry delay; retry later.") from None
                     time.sleep(int(wait) if wait.isdigit() else 2 ** attempt)
                     continue
-                raise ExportError(f"Garmin HTTP {exc.code}; sync state was not advanced.") from None
+                raise ExportError(context + "; sync state was not advanced.") from None
             except (URLError, TimeoutError, OSError):
                 if attempt < 4:
-                    LOG.warning("Network request failed; retrying")
+                    LOG.warning("Network request failed for %s %s; retrying", method, label)
                     time.sleep(2 ** attempt)
                     continue
-                raise ExportError("Garmin network request failed; retry the sync.") from None
+                raise ExportError(f"Garmin network request failed for {method} {label}; retry the sync.") from None
         raise ExportError("Garmin request retries exhausted.")
 
     def authenticate(self):
         body, _ = self.request(TOKEN, auth=True)
-        payload = json.loads(body)
-        token = payload.get("access_token") or payload.get("accessToken")
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeError):
+            # Garmin returns the JWT as plain text, without a JSON wrapper.
+            token = body.decode("utf-8", errors="replace").strip()
+            if len(token.split(".")) != 3 or any(c.isspace() for c in token):
+                raise ExportError("Unexpected token response format; sync incomplete.") from None
+        else:
+            token = (payload.get("access_token") or payload.get("accessToken")) if isinstance(payload, dict) else None
         if not isinstance(token, str) or not token:
             raise ExportError("Token response has no access_token/accessToken.")
         self.token = token
@@ -115,15 +162,29 @@ def days(start, end):
 
 def fetch(client, root, run, name, path, query, records, binary=False):
     body, status = client.request(path, query, binary=binary)
-    LOG.debug("Fetched endpoint %s: HTTP %d, %d bytes", path.split("/")[1], status, len(body))
+    label = request_label(path, query)
     relative = Path("raw") / run / (name + (".bin" if binary else ".json"))
     atomic_write(root / relative, body)
     metadata = {"source": str(relative), "endpoint": path, "query": query,
                 "status": status, "fetched_at": datetime.now(timezone.utc).isoformat()}
     if binary:
+        LOG.debug("Response %s: HTTP %d; original activity archive saved", label, status)
         records.append(metadata)
         return None
-    payload = json.loads(body) if body.strip() else None
+    try:
+        payload = json.loads(body) if body.strip() else None
+    except (ValueError, UnicodeError):
+        raise ExportError(f"Invalid JSON response for GET {label}: HTTP {status}; raw response saved; sync incomplete.") from None
+    if isinstance(payload, list):
+        summary = f"JSON array, {len(payload)} items"
+    elif isinstance(payload, dict):
+        fields = [key for key in payload if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", key)]
+        summary = "JSON object; fields=" + ", ".join(fields[:20])
+        if len(payload) > 20:
+            summary += ", …"
+    else:
+        summary = "empty response" if not body.strip() else "JSON " + type(payload).__name__
+    LOG.debug("Response %s: HTTP %d; %s", label, status, summary)
     items = payload if isinstance(payload, list) else [payload]
     for item in items:
         records.append({**metadata, "data": item})

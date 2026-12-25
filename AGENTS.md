@@ -16,13 +16,21 @@
 - Use the official Garmin Personal API and verify endpoint/date parameters against its Swagger documentation. Do not introduce unofficial Garmin Connect login flows.
 - Preserve existing configuration layers and environment conventions. Update `.env.example` and `README.md` when configuration or usage changes.
 
+## Garmin response formats and diagnostics
+
+- The Personal API token endpoint can return a plain-text JWT. Use `Accept: */*` and support both plain-text tokens and JSON token wrappers; requiring JSON can cause HTTP 406.
+- Original activity downloads use `Accept: application/x-zip-compressed`, as specified in Garmin's Swagger. Requesting `application/octet-stream` can cause HTTP 406 (`NotAcceptableException`). Keep the downloaded bytes unchanged.
+- Debug logs should identify the method, redacted endpoint, date/pagination parameters and response structure (array counts or object field names), rather than only service names and byte counts.
+- HTTP errors may expose bounded, redacted Garmin diagnostic fields (`error`, `message`, `clientMessage`, `error_description`, `errorId`). Preserve the error reference ID; never dump entire error bodies or arbitrary payload fields.
+- A successful day without activities does not validate activity details, workouts or downloads. When live validation is authorized, include a day with an activity and use a separate directory under `data/diagnostics/` so the normal sync cursor is unchanged; retain the single-writer lock.
+
 ## Privacy and output
 
 - Never hardcode, print, or track secrets. Credentials belong in ignored `.env`; keep tokens in memory.
 - Keep all downloaded data, raw responses, AI exports, manifests, locks, sync state and any saved logs under ignored `data/`.
 - Git author/committer name and email are the only intended personal metadata in the repository. Use synthetic test fixtures only.
 - Keep `.env`, `data/` and local metadata excluded from the Docker build context. Never force-add ignored personal files.
-- Logs must exclude credentials, authorization headers, response bodies, activity IDs and personal metric values, including at DEBUG level.
+- Logs must exclude credentials, authorization headers, full response bodies, activity IDs and personal metric values, including at DEBUG level. Only the filtered diagnostic error fields described above may be surfaced.
 - Preserve raw response bytes. AI records must retain Garmin field names and values and reference their source; do not guess units or convert missing values to zero.
 
 ## Sync correctness

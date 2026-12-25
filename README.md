@@ -61,7 +61,7 @@ Field names, units, timestamps and nulls retain Garmin's meanings; there are no 
 
 ## Privacy and validation
 
-`.env`, data, state and Python caches are ignored. The Docker context allows only source, endpoint definitions and synthetic tests. New output uses restrictive permissions. Logs go to stderr with timestamps; debug output excludes headers, bodies, tokens, activity IDs and personal metric values. Do not force-add ignored files. Keep any credentials or real personal test data out of source; Git author/committer name and email are the only intended personal metadata in the repository. No commits are made by the setup.
+`.env`, data, state and Python caches are ignored. The Docker context allows only source, endpoint definitions and synthetic tests. New output uses restrictive permissions. Logs go to stderr with timestamps. Debug output shows request methods, endpoint paths, date/pagination parameters, the requested response format, HTTP status, and response structure (array counts or object field names). Activity IDs are redacted; successful response bodies, authorization headers, tokens and personal metric values are excluded. HTTP failures include Garmin's diagnostic message/error fields and error reference ID, with credentials, activity IDs, email addresses and numeric values filtered. Invalid JSON errors identify the endpoint; the raw response remains under `data/`. Do not force-add ignored files. Keep any credentials or real personal test data out of source; Git author/committer name and email are the only intended personal metadata in the repository. No commits are made by the setup.
 
 ```sh
 docker compose run --rm --entrypoint python exporter -m unittest discover -s tests
